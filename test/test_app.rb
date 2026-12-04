@@ -472,4 +472,322 @@ class TestApp < Minitest::Test
     assert_equal 200, res_json.status
     assert_equal "2026-11-26T02:15:00Z", JSON.parse(res_json.body)["published"]
   end
+
+  def test_resolve_object_html_autodiscovery_and_actor_url_error
+    orig_signed_get = Rubicairn::HttpSig.method(:signed_get)
+    Rubicairn::HttpSig.singleton_class.define_method(:signed_get) do |url:, **_kwargs|
+      case url
+      when "https://social.example/@info/post-1"
+        {
+          status: 200,
+          headers: { "content-type" => "text/html; charset=utf-8" },
+          body: '<html><head><link rel="alternate" type="application/activity+json" href="/notes/post-1"></head></html>'
+        }
+      when "https://social.example/notes/post-1"
+        {
+          status: 200,
+          headers: { "content-type" => "application/activity+json" },
+          body: JSON.generate(
+            "id" => "https://social.example/notes/post-1",
+            "type" => "Note",
+            "attributedTo" => "https://social.example/users/info",
+            "content" => "<p>Hello</p>"
+          )
+        }
+      when "https://social.example/@info"
+        {
+          status: 200,
+          headers: { "content-type" => "text/html; charset=utf-8" },
+          body: '<html><head><link rel="alternate" type="application/activity+json" href="https://social.example/users/info"></head></html>'
+        }
+      when "https://social.example/users/info"
+        {
+          status: 200,
+          headers: { "content-type" => "application/activity+json" },
+          body: JSON.generate(
+            "id" => "https://social.example/users/info",
+            "type" => "Organization",
+            "inbox" => "https://social.example/users/info/inbox"
+          )
+        }
+      else
+        { status: 404, headers: {}, body: "" }
+      end
+    end
+
+    resolved = Rubicairn::ActivityPub.resolve_object("https://social.example/@info/post-1", config: @config)
+    assert_equal "https://social.example/notes/post-1", resolved[:object_uri]
+    assert_equal "https://social.example/users/info", resolved[:actor_uri]
+    assert_equal "https://social.example/users/info/inbox", resolved[:inbox_uri]
+
+    err = assert_raises(Rubicairn::ActivityPub::ResolutionError) do
+      Rubicairn::ActivityPub.resolve_object("https://social.example/@info", config: @config)
+    end
+    assert_includes err.message, "このURLはアカウントのようです"
+  ensure
+    Rubicairn::HttpSig.singleton_class.define_method(:signed_get, orig_signed_get)
+  end
+
+  def test_rss_reader_falls_back_to_activitypub_outbox_on_html_response
+    orig_request = Rubicairn::SafeHTTP.method(:request)
+    Rubicairn::SafeHTTP.singleton_class.define_method(:request) do |url:, **_kwargs|
+      case url
+      when "https://social.example/@info.rss"
+        {
+          status: 200,
+          headers: { "content-type" => "text/html; charset=utf-8" },
+          body: "<!DOCTYPE html><html><head><link rel='stylesheet' href='/a.css'></head><body>Profile</body></html>"
+        }
+      when "https://social.example/users/info"
+        {
+          status: 200,
+          headers: { "content-type" => "application/activity+json" },
+          body: JSON.generate("id" => "https://social.example/users/info", "outbox" => "https://social.example/users/info/outbox")
+        }
+      when "https://social.example/users/info/outbox"
+        {
+          status: 200,
+          headers: { "content-type" => "application/activity+json" },
+          body: JSON.generate(
+            "type" => "OrderedCollection",
+            "first" => "https://social.example/users/info/outbox?page=true"
+          )
+        }
+      when "https://social.example/users/info/outbox?page=true"
+        {
+          status: 200,
+          headers: { "content-type" => "application/activity+json" },
+          body: JSON.generate(
+            "type" => "OrderedCollectionPage",
+            "orderedItems" => [
+              {
+                "type" => "Create",
+                "published" => "2026-11-26T00:00:00Z",
+                "object" => {
+                  "id" => "https://social.example/notes/1",
+                  "type" => "Note",
+                  "url" => "https://social.example/@info/1",
+                  "published" => "2026-11-26T00:00:00Z",
+                  "content" => "<p>Hello &amp; <b>World</b></p>"
+                }
+              },
+              {
+                "type" => "Create",
+                "published" => "2026-11-25T00:00:00Z",
+                "object" => {
+                  "id" => "javascript:alert(1)",
+                  "type" => "Note",
+                  "url" => "javascript:alert(1)",
+                  "content" => "<p>Safe text only</p>"
+                }
+              }
+            ]
+          )
+        }
+      else
+        { status: 404, headers: {}, body: "" }
+      end
+    end
+
+    res = Rubicairn::RssReader.new(@config).fetch_all(
+      [
+        {
+          "handle" => "info@social.example",
+          "actor_uri" => "https://social.example/users/info",
+          "rss_url" => "https://social.example/@info.rss"
+        }
+      ],
+      force: true
+    )
+
+    assert_empty res[:errors]
+    assert_equal 2, res[:items].size
+    assert_equal "info@social.example", res[:items].first[:author]
+    assert_equal "https://social.example/@info/1", res[:items].first[:url]
+    assert_equal "Hello & World", res[:items].first[:text]
+    assert_nil res[:items].last[:url]
+    assert_equal "Safe text only", res[:items].last[:text]
+  ensure
+    Rubicairn::SafeHTTP.singleton_class.define_method(:request, orig_request)
+  end
+
+  def test_admin_rss_tab_protects_handles_from_email_obfuscation
+    @db.create_following(
+      actor_uri: "https://social.example/users/info",
+      inbox_uri: "https://social.example/users/info/inbox",
+      handle: "info@social.example",
+      rss_url: "https://social.example/@info.rss",
+      follow_activity_id: "https://example.com/users/alice#follow-2"
+    )
+
+    orig_request = Rubicairn::SafeHTTP.method(:request)
+    Rubicairn::SafeHTTP.singleton_class.define_method(:request) do |url:, **_kwargs|
+      case url
+      when "https://social.example/@info.rss"
+        {
+          status: 200,
+          headers: { "content-type" => "text/html; charset=utf-8" },
+          body: "<html><body>no rss</body></html>"
+        }
+      when "https://social.example/users/info"
+        {
+          status: 200,
+          headers: { "content-type" => "application/activity+json" },
+          body: JSON.generate("id" => "https://social.example/users/info", "outbox" => "https://social.example/users/info/outbox")
+        }
+      when "https://social.example/users/info/outbox"
+        {
+          status: 200,
+          headers: { "content-type" => "application/activity+json" },
+          body: JSON.generate(
+            "type" => "OrderedCollection",
+            "orderedItems" => [
+              {
+                "type" => "Create",
+                "published" => "2026-11-26T00:00:00Z",
+                "object" => {
+                  "id" => "https://social.example/notes/1",
+                  "type" => "Note",
+                  "url" => "https://social.example/@info/1",
+                  "published" => "2026-11-26T00:00:00Z",
+                  "content" => "<p>Inline action test</p>"
+                }
+              }
+            ]
+          )
+        }
+      else
+        { status: 404, headers: {}, body: "" }
+      end
+    end
+
+    res = @req.get("/admin?tab=rss&refresh_rss=1", admin_headers)
+    assert_equal 200, res.status
+    assert_includes res.body, "<!--email_off-->info<span>@</span>social.example"
+    assert_includes res.body, 'action="/admin/likes"'
+    assert_includes res.body, 'action="/admin/boosts"'
+    assert_includes res.body, 'name="return_tab" value="rss"'
+    assert_includes res.body, 'value="https://social.example/@info/1"'
+  ensure
+    Rubicairn::SafeHTTP.singleton_class.define_method(:request, orig_request)
+  end
+
+  def test_boost_displays_sanitized_on_public_page_and_outbox_and_disappears_on_undo
+    orig_signed_get = Rubicairn::HttpSig.method(:signed_get)
+    Rubicairn::HttpSig.singleton_class.define_method(:signed_get) do |url:, **_kwargs|
+      case url
+      when "https://social.example/@info/post-xss"
+        {
+          status: 200,
+          headers: { "content-type" => "application/activity+json" },
+          body: JSON.generate(
+            "id" => "https://social.example/notes/post-xss",
+            "type" => "Note",
+            "url" => "https://social.example/@info/post-xss",
+            "attributedTo" => "https://social.example/users/info",
+            "content" => '<script>alert(1)</script><p>Hello <b>Boost</b> https://social.example/ok</p>'
+          )
+        }
+      when "https://social.example/users/info"
+        {
+          status: 200,
+          headers: { "content-type" => "application/activity+json" },
+          body: JSON.generate(
+            "id" => "https://social.example/users/info",
+            "type" => "Organization",
+            "name" => "NaCl Info",
+            "preferredUsername" => "info",
+            "inbox" => "https://social.example/users/info/inbox"
+          )
+        }
+      else
+        { status: 404, headers: {}, body: "" }
+      end
+    end
+
+    cookie, token = fetch_admin_session_and_csrf
+    res_boost = @req.post(
+      "/admin/boosts",
+      admin_headers(cookie).merge(
+        params: { "url" => "https://social.example/@info/post-xss", "authenticity_token" => token }
+      )
+    )
+    assert_includes [302, 303], res_boost.status
+    assert_includes res_boost.headers["location"], "msg=boosted"
+
+    # Duplicate boost is rejected cleanly
+    res_dup = @req.post(
+      "/admin/boosts",
+      admin_headers(cookie).merge(
+        params: { "url" => "https://social.example/@info/post-xss", "authenticity_token" => token }
+      )
+    )
+    assert_includes [302, 303], res_dup.status
+    assert_equal 1, @db.list_boosts.size
+
+    # Public page shows sanitized boost under strict CSP
+    res_pub = @req.get("/users/alice", "HTTP_ACCEPT" => "text/html")
+    assert_equal 200, res_pub.status
+    assert_includes res_pub.headers["content-security-policy"], "default-src 'none'"
+    assert_includes res_pub.body, "↻ ブースト"
+    assert_includes res_pub.body, "NaCl Info"
+    assert_includes res_pub.body, "<!--email_off--><span>@</span>info<span>@</span>social.example<!--/email_off-->"
+    assert_includes res_pub.body, "Hello Boost"
+    assert_includes res_pub.body, 'rel="nofollow noopener noreferrer"'
+    refute_includes res_pub.body, "<script>"
+
+    # Outbox includes Announce activity
+    res_outbox = @req.get("/users/alice/outbox")
+    assert_equal 200, res_outbox.status
+    outbox = JSON.parse(res_outbox.body)
+    announce = outbox["orderedItems"].find { |i| i["type"] == "Announce" }
+    refute_nil announce
+    assert_equal "https://social.example/notes/post-xss", announce["object"]
+
+    # Undo removes boost from public page and outbox
+    boost_id = @db.list_boosts.first["id"]
+    res_undo = @req.post(
+      "/admin/boosts/#{boost_id}/undo",
+      admin_headers(cookie).merge(params: { "authenticity_token" => token })
+    )
+    assert_includes [302, 303], res_undo.status
+
+    res_pub_after = @req.get("/users/alice", "HTTP_ACCEPT" => "text/html")
+    refute_includes res_pub_after.body, "Hello Boost"
+    res_outbox_after = @req.get("/users/alice/outbox")
+    assert_equal 0, JSON.parse(res_outbox_after.body)["totalItems"]
+  ensure
+    Rubicairn::HttpSig.singleton_class.define_method(:signed_get, orig_signed_get)
+  end
+
+  def test_db_migrates_legacy_boosts_table
+    legacy_path = File.join(@tmpdir, "legacy.db")
+    raw = SQLite3::Database.new(legacy_path)
+    raw.execute(<<~SQL)
+      CREATE TABLE boosts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        target_object_uri TEXT UNIQUE NOT NULL,
+        target_actor_uri TEXT NOT NULL,
+        target_inbox_uri TEXT NOT NULL,
+        activity_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    SQL
+    raw.close
+
+    migrated = Rubicairn::DB.new(legacy_path)
+    id = migrated.create_boost(
+      target_object_uri: "https://social.example/notes/1",
+      target_actor_uri: "https://social.example/users/info",
+      target_inbox_uri: "https://social.example/users/info/inbox",
+      activity_id: "https://example.com/users/alice#announce-1",
+      target_url: "https://social.example/@info/1",
+      target_author_name: "Info",
+      target_author_handle: "@info@social.example",
+      target_content_text: "Migrated text"
+    )
+    row = migrated.find_boost(id)
+    assert_equal "Migrated text", row["target_content_text"]
+    migrated.close
+  end
 end

@@ -21,11 +21,20 @@ module Rubicairn
 
     AS_CONTEXT = "https://www.w3.org/ns/activitystreams"
     PUBLIC_COLLECTION = "https://www.w3.org/ns/activitystreams#Public"
+    ACTOR_TYPES = %w[Person Organization Service Group Application].freeze
 
     module_function
 
     def generate_activity_id(config, prefix = "activity")
       "#{config.actor_uri}##{prefix}-#{SecureRandom.uuid}"
+    end
+
+    def strip_html_to_plain_text(html, max_length: 2000)
+      str = html.to_s.encode("UTF-8", invalid: :replace, undef: :replace, replace: "")
+      str = str.gsub(%r{</p>|<br\s*/?>}i, "\n")
+      str = str.gsub(/<[^>]*>/, "")
+      str = CGI.unescapeHTML(str)
+      str.gsub(/\n{3,}/, "\n\n").strip[0, max_length]
     end
 
     def format_content_html(raw)
@@ -121,8 +130,8 @@ module Rubicairn
       }
     end
 
-    def outbox_json(config, notes)
-      items = notes.map do |note|
+    def outbox_json(config, notes, boosts: [])
+      note_items = notes.map do |note|
         uri = config.note_uri(note["id"])
         {
           "id" => "#{uri}#create",
@@ -133,6 +142,20 @@ module Rubicairn
           "object" => note_json(config, note, include_context: false)
         }
       end
+
+      boost_items = boosts.map do |boost|
+        {
+          "id" => boost["activity_id"],
+          "type" => "Announce",
+          "actor" => config.actor_uri,
+          "published" => boost["created_at"],
+          "to" => [PUBLIC_COLLECTION],
+          "cc" => [boost["target_actor_uri"]],
+          "object" => boost["target_object_uri"]
+        }
+      end
+
+      items = (note_items + boost_items).sort_by { |i| i["published"].to_s }.reverse.first(50)
 
       {
         "@context" => AS_CONTEXT,
@@ -252,28 +275,68 @@ module Rubicairn
       raise ResolutionError, e.message
     end
 
+    def discover_activitypub_url(html, base_url)
+      snippet = html.to_s[0, 65_536]
+      snippet.scan(/<link\b[^>]*>/i) do |tag|
+        attrs = {}
+        tag.scan(/\b([a-z][a-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i) do |k, v1, v2, v3|
+          attrs[k.downcase] = CGI.unescapeHTML(v1 || v2 || v3 || "")
+        end
+        next unless attrs["rel"].to_s.downcase.split.include?("alternate")
+        next unless attrs["type"].to_s.match?(%r{application/(activity|ld)\+json}i)
+
+        href = attrs["href"].to_s.strip
+        next if href.empty?
+
+        begin
+          resolved = URI.join(base_url, href).to_s
+          SafeHTTP.parse_http_uri!(resolved)
+          return resolved
+        rescue URI::InvalidURIError, SafeHTTP::Error
+          next
+        end
+      end
+      nil
+    end
+
+    def extract_actor_hash(actor_doc, fallback_uri)
+      return nil unless actor_doc.is_a?(Hash) && !actor_doc["id"].to_s.empty? && !actor_doc["inbox"].to_s.empty?
+
+      actor_uri = actor_doc["id"].to_s
+      inbox_uri = actor_doc["inbox"].to_s
+      user = actor_doc["preferredUsername"].to_s
+      user = fallback_uri.path.split("/").reject(&:empty?).last.to_s.delete_prefix("@") if user.empty?
+      host = URI.parse(actor_uri).host || fallback_uri.host
+      {
+        actor_uri: actor_uri,
+        inbox_uri: inbox_uri,
+        user: user,
+        host: host,
+        handle: "#{user}@#{host}"
+      }
+    end
+
     def resolve_actor_url(url, config:)
       uri = SafeHTTP.parse_http_uri!(url)
       actor_res = HttpSig.signed_get(url: url, config: config)
       if actor_res[:status].between?(200, 299)
         begin
           actor_doc = JSON.parse(actor_res[:body])
-          if actor_doc.is_a?(Hash) && !actor_doc["id"].to_s.empty? && !actor_doc["inbox"].to_s.empty?
-            actor_uri = actor_doc["id"].to_s
-            inbox_uri = actor_doc["inbox"].to_s
-            user = actor_doc["preferredUsername"].to_s
-            user = uri.path.split("/").reject(&:empty?).last.to_s.delete_prefix("@") if user.empty?
-            host = URI.parse(actor_uri).host || uri.host
-            return {
-              actor_uri: actor_uri,
-              inbox_uri: inbox_uri,
-              user: user,
-              host: host,
-              handle: "#{user}@#{host}"
-            }
-          end
+          parsed = extract_actor_hash(actor_doc, uri)
+          return parsed if parsed
         rescue JSON::ParserError
-          # Fallback to WebFinger when profile URL returns HTML
+          alt_url = discover_activitypub_url(actor_res[:body], url)
+          if alt_url
+            alt_res = HttpSig.signed_get(url: alt_url, config: config)
+            if alt_res[:status].between?(200, 299)
+              begin
+                parsed = extract_actor_hash(JSON.parse(alt_res[:body]), uri)
+                return parsed if parsed
+              rescue JSON::ParserError
+                # Fall through to WebFinger
+              end
+            end
+          end
         end
       end
 
@@ -324,7 +387,24 @@ module Rubicairn
       obj_res = HttpSig.signed_get(url: post_url, config: config)
       raise ResolutionError, "Object fetch returned #{obj_res[:status]}" unless obj_res[:status].between?(200, 299)
 
-      doc = JSON.parse(obj_res[:body])
+      doc = begin
+              JSON.parse(obj_res[:body])
+            rescue JSON::ParserError
+              alt_url = discover_activitypub_url(obj_res[:body], post_url)
+              raise ResolutionError, "投稿の ActivityPub JSON を取得できませんでした" unless alt_url
+
+              alt_res = HttpSig.signed_get(url: alt_url, config: config)
+              raise ResolutionError, "Object fetch returned #{alt_res[:status]}" unless alt_res[:status].between?(200, 299)
+
+              JSON.parse(alt_res[:body])
+            end
+
+      raise ResolutionError, "投稿の ActivityPub JSON が不正です" unless doc.is_a?(Hash)
+
+      if ACTOR_TYPES.include?(doc["type"].to_s) || (doc["attributedTo"].nil? && !doc["inbox"].to_s.empty?)
+        raise ResolutionError, "このURLはアカウントのようです。ブースト／いいねには個別の投稿URLを指定してください。"
+      end
+
       object_id = doc["id"]
       attr_raw = doc["attributedTo"]
       attributed_to = case attr_raw
@@ -339,17 +419,25 @@ module Rubicairn
         raise ResolutionError, "Object missing id or attributedTo"
       end
 
-      inbox_uri = fetch_actor_inbox(attributed_to, config: config)
+      actor_info = fetch_actor_info(attributed_to, config: config)
+      raw_url = (doc["url"].is_a?(String) ? doc["url"] : nil) || object_id.to_s
+      target_url = raw_url.strip.start_with?("https://", "http://") ? raw_url.strip[0, 500] : nil
+      content_text = strip_html_to_plain_text(doc["content"] || doc["summary"] || "")
+
       {
         object_uri: object_id,
         actor_uri: attributed_to,
-        inbox_uri: inbox_uri
+        inbox_uri: actor_info[:inbox_uri],
+        target_url: target_url,
+        author_name: actor_info[:name],
+        author_handle: actor_info[:handle],
+        content_text: content_text
       }
     rescue SafeHTTP::Error, JSON::ParserError => e
       raise ResolutionError, e.message
     end
 
-    def fetch_actor_inbox(actor_uri, config:)
+    def fetch_actor_info(actor_uri, config:)
       res = HttpSig.signed_get(url: actor_uri, config: config)
       raise ResolutionError, "Actor fetch returned #{res[:status]}" unless res[:status].between?(200, 299)
 
@@ -357,9 +445,26 @@ module Rubicairn
       inbox = doc["inbox"]
       raise ResolutionError, "Actor missing inbox" if inbox.to_s.empty?
 
-      inbox
+      name = doc["name"].to_s.gsub(/[\r\n\t]+/, " ").strip[0, 120]
+      username = doc["preferredUsername"].to_s.strip
+      host = begin
+               URI.parse(actor_uri).host
+             rescue URI::InvalidURIError
+               nil
+             end
+      handle = (!username.empty? && host) ? "@#{username}@#{host}"[0, 200] : actor_uri.to_s[0, 200]
+
+      {
+        inbox_uri: inbox,
+        name: name.empty? ? username[0, 120] : name,
+        handle: handle
+      }
     rescue SafeHTTP::Error, JSON::ParserError => e
       raise ResolutionError, e.message
+    end
+
+    def fetch_actor_inbox(actor_uri, config:)
+      fetch_actor_info(actor_uri, config: config)[:inbox_uri]
     end
 
     def deliver(inbox_uri:, payload:, config:)
